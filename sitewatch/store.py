@@ -247,6 +247,14 @@ def get_user_by_email(email):
                          (email.strip(),)).fetchone()
         return dict(row) if row else None
 
+def reset_user_password(email, password_hash):
+    with connect() as db:
+        row = db.execute("SELECT id FROM users WHERE email=? COLLATE NOCASE", (email.strip(),)).fetchone()
+        if not row: return False
+        db.execute("UPDATE users SET password_hash=? WHERE id=?", (password_hash,row["id"]))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (row["id"],))
+        return True
+
 def list_users(organization_id):
     with connect() as db:
         return [dict(r) for r in db.execute("SELECT id,email,role,created_at FROM users WHERE organization_id=? ORDER BY id", (organization_id,)).fetchall()]

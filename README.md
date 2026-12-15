@@ -27,6 +27,12 @@ Create the first organization owner. The password is entered at a hidden prompt:
 python manage_users.py --organization "Acme Team" --email owner@example.com
 ```
 
+If an account already exists but the password is forgotten, reset it from the coordinator’s local terminal (this revokes existing browser sessions):
+
+```powershell
+python manage_users.py --reset-password-for owner@example.com
+```
+
 Start the app:
 
 ```powershell
