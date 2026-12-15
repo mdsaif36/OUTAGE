@@ -4,7 +4,10 @@ from sitewatch.web import serve
 from sitewatch.worker import start_background
 
 if __name__ == "__main__":
-    initialize()
+    try:
+        initialize()
+    except RuntimeError as exc:
+        raise SystemExit("Sitewatch startup blocked: %s" % exc)
     host = os.environ.get("SITEWATCH_HOST", "127.0.0.1")
     port = int(os.environ.get("SITEWATCH_PORT", "8000"))
     worker_count = max(1, min(8, int(os.environ.get("SITEWATCH_WORKERS", "2"))))
