@@ -171,6 +171,20 @@ def initialize():
         legacy = db.execute("SELECT id,webhook_url FROM monitors WHERE webhook_url IS NOT NULL AND webhook_url!='' AND webhook_url NOT LIKE ?", (PREFIX + "%",)).fetchall()
         for row in legacy:
             db.execute("UPDATE monitors SET webhook_url=? WHERE id=?", (encrypt(row["webhook_url"]), row["id"]))
+        default_org = db.execute("SELECT id FROM organizations ORDER BY id LIMIT 1").fetchone()
+        if not default_org:
+            cur = db.execute("INSERT INTO organizations(name,created_at) VALUES('Local Sitewatch',?)", (now_iso(),))
+            default_org_id = cur.lastrowid
+        else:
+            default_org_id = default_org["id"]
+        db.execute("UPDATE monitors SET organization_id=? WHERE organization_id IS NULL", (default_org_id,))
+
+def default_organization_id():
+    with connect() as db:
+        row = db.execute("SELECT id FROM organizations ORDER BY id LIMIT 1").fetchone()
+        if row: return row["id"]
+        cur = db.execute("INSERT INTO organizations(name,created_at) VALUES('Local Sitewatch',?)", (now_iso(),))
+        return cur.lastrowid
 
 def enqueue_job(db, kind, monitor_id, payload, dedupe_key, available_at=None):
     stamp = now_iso()

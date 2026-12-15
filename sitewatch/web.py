@@ -1,27 +1,18 @@
 import json
 import hmac
-import os
 import re
-import threading
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from http.cookies import SimpleCookie
 from urllib.parse import urlparse, urlsplit
 from . import service
 from . import auth
 from .agent_protocol import signature as agent_signature
-from .store import (connect, enqueue_manual_check, list_deliveries, get_session,
-                    create_session, delete_session, get_user_by_email, has_users,
-                    create_member, list_users, list_org_incidents, list_org_checks,
+from .store import (connect, enqueue_manual_check, list_deliveries, list_org_checks,
                     audit_event, list_audit_events)
 from .store import (get_probe_agent, register_probe_request, get_agent_monitors,
-                    record_regional_result, remote_probes_configured, list_probe_agents)
-
-_login_failures = {}
-_login_lock = threading.Lock()
-_LOGIN_WINDOW = 15 * 60
-_LOGIN_LIMIT = 8
+                    record_regional_result, remote_probes_configured, list_probe_agents,
+                    default_organization_id)
 
 INDEX = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -38,10 +29,9 @@ form{display:grid;gap:10px}label{font-size:12px;color:#34445c;font-weight:600}in
 button{border:0;border-radius:7px;background:var(--blue);color:white;padding:9px 12px;font-weight:650;cursor:pointer}.secondary{background:#e9eff9;color:#24456f}
 .incident{padding:12px;border:1px solid #f0c6c6;border-radius:8px;background:#fff7f7;margin-bottom:10px}.empty{color:var(--muted);font-size:13px}
 .note{font-size:11px;color:var(--muted);font-weight:400}.delivery{padding:10px 0;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:10px}
-@media(max-width:780px){.grid{grid-template-columns:1fr}header{padding:18px 20px}}.auth{max-width:420px;margin:8vh auto}.hidden{display:none!important}
-</style></head><body><header><h1>Sitewatch</h1><span><span id="who"></span> <button id="logout" class="secondary hidden">Sign out</button></span></header>
-<main id="login" class="wrap hidden"><section class="card auth"><h2>Sign in</h2><p class="sub">Use your Sitewatch team account.</p><p id="setup-note" class="note"></p><form id="login-form"><label>Email<input name="email" type="email" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button>Sign in</button><div id="login-error" class="small"></div></form></section></main>
-<main id="app" class="wrap hidden"><div class="grid"><section class="card"><h2>Monitors</h2><p class="sub">Checks use the local queue or your configured remote regions</p><div id="monitors">Loading…</div></section>
+@media(max-width:780px){.grid{grid-template-columns:1fr}header{padding:18px 20px}}.hidden{display:none!important}
+</style></head><body><header><h1>Sitewatch</h1><span>Local monitoring · organization <span id="org-id"></span></span></header>
+<main id="app" class="wrap"><div class="grid"><section class="card"><h2>Monitors</h2><p class="sub">Checks use the local queue or your configured remote regions</p><div id="monitors">Loading…</div></section>
 <section class="card"><h2>Add a monitor</h2><p class="sub">Public HTTP/HTTPS targets only</p>
 <form id="add"><label>Service name<input name="name" required maxlength="100" placeholder="Checkout API"></label>
 <label>URL<input name="url" type="url" required placeholder="https://example.com/health"></label>
@@ -53,13 +43,11 @@ button{border:0;border-radius:7px;background:var(--blue);color:white;padding:9px
 <button>Add monitor</button><div id="error" class="small"></div></form></section></div>
 <section class="card"><h2>Active incidents</h2><div id="incidents">Loading…</div></section>
 <section class="card"><h2>Alert delivery activity</h2><div id="deliveries">Loading…</div></section>
-<section class="card hidden" id="team-card"><h2>Team members</h2><div id="users"></div><form id="user-form"><label>New member email<input name="email" type="email" required></label><label>Temporary password (12+ characters)<input name="password" type="password" minlength="12" required></label><button>Add member</button><div id="user-error" class="small"></div></form></section>
-<section class="card hidden" id="probe-card"><h2>Remote probe regions</h2><p class="sub">Provision credentials locally with <code>python manage_agents.py create --organization-id YOUR_ORG_ID --region ap-south-1</code>. The token is shown once.</p><div id="probe-agents"></div></section>
-<section class="card hidden" id="audit-card"><h2>Recent audit events</h2><div id="audit-events"></div></section></main>
+<section class="card" id="probe-card"><h2>Remote probe regions</h2><p class="sub">Provision credentials locally with <code>python manage_agents.py create --organization-id <span id="org-id-command">1</span> --region ap-south-1</code>. The token is shown once.</p><div id="probe-agents"></div></section>
+<section class="card" id="audit-card"><h2>Recent audit events</h2><div id="audit-events"></div></section></main>
 <script>
 function node(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=String(text);if(cls)e.className=cls;return e}
-let csrfToken='';
-async function request(url,options={}){options.headers={...(options.headers||{})};if(options.method&&options.method!=='GET'&&url!='/api/login')options.headers['X-CSRF-Token']=csrfToken;const r=await fetch(url,options);const data=r.status===204?null:await r.json();if(!r.ok)throw new Error(data?.error||'Request failed');return data}
+async function request(url,options={}){const r=await fetch(url,options);const data=r.status===204?null:await r.json();if(!r.ok)throw new Error(data?.error||'Request failed');return data}
 async function load(){try{
 const [monitors,incidents,deliveries]=await Promise.all([request('/api/monitors'),request('/api/incidents'),request('/api/notifications')]);
 const mb=document.querySelector('#monitors');mb.replaceChildren();
@@ -78,14 +66,10 @@ for(const d of deliveries){const item=node('div',null,'delivery');item.append(no
 }catch(e){document.querySelector('#error').textContent=e.message}}
 document.querySelector('#add').addEventListener('submit',async e=>{e.preventDefault();const form=e.target,body=Object.fromEntries(new FormData(form));body.interval_seconds=Number(body.interval_seconds);body.timeout_seconds=Number(body.timeout_seconds);
 try{await request('/api/monitors',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});form.reset();document.querySelector('#error').textContent='Monitor added; first check queued.';load()}catch(err){document.querySelector('#error').textContent=err.message}});
-async function boot(){const s=await request('/api/session');if(!s.authenticated){document.querySelector('#login').classList.remove('hidden');document.querySelector('#app').classList.add('hidden');document.querySelector('#setup-note').textContent=s.needs_setup?'No account exists in this database yet. In PowerShell, run: python manage_users.py --organization "Your Team" --email you@example.com':'If you forgot your password, reset it locally with: python manage_users.py --reset-password-for you@example.com';return}csrfToken=s.csrf_token;document.querySelector('#login').classList.add('hidden');document.querySelector('#app').classList.remove('hidden');document.querySelector('#who').textContent=s.user.email+' · '+s.user.organization_name+' (org '+s.user.organization_id+')';document.querySelector('#logout').classList.remove('hidden');if(s.user.role==='owner'){document.querySelector('#team-card').classList.remove('hidden');document.querySelector('#probe-card').classList.remove('hidden');document.querySelector('#audit-card').classList.remove('hidden');loadUsers();loadAudit();loadProbes()}load()}
-document.querySelector('#login-form').addEventListener('submit',async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.target));try{await request('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});boot()}catch(err){document.querySelector('#login-error').textContent=err.message}});
-document.querySelector('#logout').addEventListener('click',async()=>{await request('/api/logout',{method:'POST'});location.reload()});
-async function loadUsers(){try{const rows=await request('/api/users'),box=document.querySelector('#users');box.replaceChildren();for(const u of rows)box.append(node('div',u.email+' · '+u.role,'delivery'))}catch(e){document.querySelector('#user-error').textContent=e.message}}
+async function boot(){try{const s=await request('/api/local');document.querySelector('#org-id').textContent=s.organization_id;document.querySelector('#org-id-command').textContent=s.organization_id;loadAudit();loadProbes();load()}catch(e){document.querySelector('#error').textContent=e.message}}
 async function loadAudit(){try{const rows=await request('/api/audit'),box=document.querySelector('#audit-events');box.replaceChildren();for(const a of rows){const item=node('div',null,'delivery');item.append(node('span',a.actor_email+' · '+a.action+' '+a.target_type+' '+(a.target_id||'')),node('span',a.created_at,'small'));box.append(item)}}catch(e){document.querySelector('#audit-events').textContent=e.message}}
 async function loadProbes(){try{const rows=await request('/api/probes'),box=document.querySelector('#probe-agents');box.replaceChildren();if(!rows.length)box.append(node('div','No remote probes configured. Local scheduling remains active.','empty'));for(const p of rows)box.append(node('div',p.region+' · '+(p.enabled?'enabled':'disabled')+' · last seen '+(p.last_seen||'never'),'delivery'))}catch(e){document.querySelector('#probe-agents').textContent=e.message}}
-document.querySelector('#user-form').addEventListener('submit',async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.target));try{await request('/api/users',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});e.target.reset();document.querySelector('#user-error').textContent='Member added.';loadUsers()}catch(err){document.querySelector('#user-error').textContent=err.message}});
-boot();setInterval(()=>{if(!document.querySelector('#app').classList.contains('hidden'))load()},5000);
+boot();setInterval(load,5000);
 </script></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
@@ -120,18 +104,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.rfile.read(size) if size else b""
         except ValueError:
             raise ValueError("Request body is too large or invalid.")
-    def session(self):
-        cookies = SimpleCookie()
-        try: cookies.load(self.headers.get("Cookie", ""))
-        except Exception: return None
-        morsel = cookies.get("sitewatch_session")
-        return get_session(auth.token_hash(morsel.value)) if morsel and morsel.value else None
-    def require_csrf(self, session):
-        supplied = self.headers.get("X-CSRF-Token", "")
-        return bool(supplied) and hmac.compare_digest(supplied, session["csrf_token"])
-    def cookie_headers(self, token, max_age=43200):
-        secure = "; Secure" if os.environ.get("SITEWATCH_COOKIE_SECURE") == "1" else ""
-        return {"Set-Cookie": "sitewatch_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%s%s" % (token, max_age, secure)}
+    def local_actor(self):
+        return {"user_id":None,"email":"Local operator","role":"owner","organization_id":default_organization_id()}
+    def same_origin(self):
+        origin = self.headers.get("Origin")
+        if not origin: return True
+        try:
+            parsed = urlsplit(origin)
+            target = urlsplit("http://" + self.headers.get("Host", ""))
+            return parsed.scheme == "http" and parsed.hostname == target.hostname and parsed.port == target.port
+        except ValueError:
+            return False
     def authenticate_probe(self, body, path):
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "): return None
@@ -153,6 +136,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/": return self.send_data(200, INDEX, "text/html; charset=utf-8")
+        if path == "/api/local": return self.send_data(200, {"mode":"local","organization_id":default_organization_id()})
         if path == "/agent/monitors":
             agent = self.authenticate_probe(b"", path)
             if not agent: return self.send_data(401, {"error":"Probe authentication failed."})
@@ -161,17 +145,10 @@ class Handler(BaseHTTPRequestHandler):
             current = self.session()
             if not current: return self.send_data(200, {"authenticated":False,"needs_setup":not has_users()})
             return self.send_data(200, {"authenticated":True,"csrf_token":current["csrf_token"],"user":{"id":current["user_id"],"email":current["email"],"role":current["role"],"organization_id":current["organization_id"],"organization_name":current["organization_name"]}})
-        current = self.session()
-        if not current: return self.send_data(401, {"error":"Sign in required."})
-        org_id = current["organization_id"]
-        if path == "/api/users":
-            if current["role"] != "owner": return self.send_data(403, {"error":"Owner role required."})
-            return self.send_data(200, list_users(org_id))
+        org_id = default_organization_id()
         if path == "/api/audit":
-            if current["role"] != "owner": return self.send_data(403, {"error":"Owner role required."})
             return self.send_data(200, list_audit_events(org_id))
         if path == "/api/probes":
-            if current["role"] != "owner": return self.send_data(403, {"error":"Owner role required."})
             return self.send_data(200, list_probe_agents(org_id))
         if path == "/api/monitors": return self.send_data(200, service.list_monitors(org_id))
         if path == "/api/incidents":
@@ -214,50 +191,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not record_regional_result(agent["id"], monitor_id, result):
                     return self.send_data(404, {"error":"Monitor is unavailable for this probe."})
                 return self.send_data(202, {"accepted":True})
-            if path == "/api/login":
-                now = time.monotonic()
-                address = self.client_address[0]
-                with _login_lock:
-                    recent = [t for t in _login_failures.get(address, []) if now - t < _LOGIN_WINDOW]
-                    _login_failures[address] = recent
-                if len(recent) >= _LOGIN_LIMIT:
-                    return self.send_data(429, {"error":"Too many sign-in attempts. Try again in 15 minutes."}, headers={"Retry-After":"900"})
-                data = self.read_body()
-                email = str(data.get("email", "")).strip()
-                password = data.get("password", "")
-                user = get_user_by_email(email) if isinstance(password, str) and len(password) <= 128 else None
-                if not user or not auth.verify_password(password, user["password_hash"]):
-                    with _login_lock: _login_failures.setdefault(address, []).append(now)
-                    return self.send_data(401, {"error":"Email or password is incorrect."})
-                with _login_lock: _login_failures.pop(address, None)
-                token = auth.new_session_token(); csrf = auth.new_csrf_token()
-                expiry = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat(timespec="seconds")
-                create_session(user["id"], auth.token_hash(token), csrf, expiry)
-                audit_event(user["organization_id"], user["id"], user["email"], "login", "session")
-                return self.send_data(200, {"ok":True}, headers=self.cookie_headers(token))
-            current = self.session()
-            if not current: return self.send_data(401, {"error":"Sign in required."})
-            if not self.require_csrf(current): return self.send_data(403, {"error":"CSRF token is missing or invalid."})
-            if path == "/api/logout":
-                cookie = SimpleCookie(); cookie.load(self.headers.get("Cookie", ""))
-                morsel = cookie.get("sitewatch_session")
-                audit_event(current["organization_id"], current["user_id"], current["email"], "logout", "session")
-                if morsel: delete_session(auth.token_hash(morsel.value))
-                return self.send_data(200, {"ok":True}, headers=self.cookie_headers("", 0))
+            if not self.same_origin(): return self.send_data(403, {"error":"Cross-origin writes are blocked in local-only mode."})
+            current = self.local_actor()
             org_id = current["organization_id"]
-            if path == "/api/users":
-                if current["role"] != "owner": return self.send_data(403, {"error":"Owner role required."})
-                data = self.read_body(); email = str(data.get("email", "")).strip().lower(); password = data.get("password", "")
-                if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254:
-                    return self.send_data(400, {"error":"Enter a valid email address."})
-                if not isinstance(password, str) or not 12 <= len(password) <= 128:
-                    return self.send_data(400, {"error":"Password must be 12 to 128 characters."})
-                try: user_id = create_member(org_id, email, auth.hash_password(password))
-                except Exception as exc:
-                    if "UNIQUE" in str(exc): return self.send_data(409, {"error":"That email already has an account."})
-                    raise
-                audit_event(org_id, current["user_id"], current["email"], "user.created", "user", user_id, {"email":email})
-                return self.send_data(201, {"id":user_id,"email":email,"role":"member"})
             if path == "/api/monitors":
                 data = self.read_body()
                 name = str(data.get("name", "")).strip()
@@ -304,9 +240,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(500, {"error":"Internal server error"})
     def do_DELETE(self):
         parts = urlparse(self.path).path.strip("/").split("/")
-        current = self.session()
-        if not current: return self.send_data(401, {"error":"Sign in required."})
-        if not self.require_csrf(current): return self.send_data(403, {"error":"CSRF token is missing or invalid."})
+        if not self.same_origin(): return self.send_data(403, {"error":"Cross-origin writes are blocked in local-only mode."})
+        current = self.local_actor()
         if len(parts) == 3 and parts[:2] == ["api", "monitors"] and parts[2].isdigit():
             monitor = service.get_monitor(int(parts[2]), current["organization_id"])
             if not monitor: return self.send_data(404, {"error":"Monitor not found"})

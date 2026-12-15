@@ -8,7 +8,7 @@ if __name__ == "__main__":
         initialize()
     except RuntimeError as exc:
         raise SystemExit("Sitewatch startup blocked: %s" % exc)
-    host = os.environ.get("SITEWATCH_HOST", "127.0.0.1")
+    host = "127.0.0.1"  # Unauthenticated local dashboard: never expose on a public interface.
     port = int(os.environ.get("SITEWATCH_PORT", "8000"))
     worker_count = max(1, min(8, int(os.environ.get("SITEWATCH_WORKERS", "2"))))
     server = serve(host, port)
