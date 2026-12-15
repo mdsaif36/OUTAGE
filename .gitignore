@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+sitewatch.db
+sitewatch.db-shm
+sitewatch.db-wal
+.venv/
+.env

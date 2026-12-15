@@ -1,0 +1,80 @@
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+from . import service
+from .checker import execute
+from .store import connect, store_result
+
+INDEX = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sitewatch</title>
+<style>
+:root{--navy:#12233f;--blue:#2666cc;--bg:#f3f6fb;--line:#dce3ed;--muted:#617086}*{box-sizing:border-box}body{margin:0;background:var(--bg);font:15px/1.5 system-ui,Segoe UI,sans-serif;color:#172438}header{background:var(--navy);color:white;padding:22px max(24px,calc((100% - 1100px)/2));display:flex;justify-content:space-between;align-items:center}header h1{margin:0;font-size:22px}header span{color:#c2d2eb;font-size:13px}.wrap{max-width:1100px;margin:28px auto;padding:0 20px}.grid{display:grid;grid-template-columns:1.25fr .75fr;gap:20px}.card{background:white;border:1px solid var(--line);border-radius:12px;padding:20px;box-shadow:0 3px 14px #162b490b}h2{font-size:17px;margin:0 0 12px}.sub,.small{color:var(--muted);font-size:12px}.sub{margin:0 0 16px}.row{border-top:1px solid var(--line);padding:14px 0;display:grid;grid-template-columns:1fr auto;gap:8px}.name{font-weight:650}.url{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.status{font-weight:700}.Up{color:#15804a}.Down{color:#c13636}.Degraded{color:#b56b00}.Unknown,.Paused{color:#607080}form{display:grid;gap:10px}label{font-size:12px;color:#34445c;font-weight:600}input{width:100%;border:1px solid #cbd5e2;border-radius:7px;padding:9px;font:inherit;margin-top:4px}button{border:0;border-radius:7px;background:var(--blue);color:white;padding:9px 12px;font-weight:650;cursor:pointer}.secondary{background:#e9eff9;color:#24456f}.incident{padding:12px;border:1px solid #f0c6c6;border-radius:8px;background:#fff7f7;margin-bottom:10px}.empty{color:var(--muted);font-size:13px}@media(max-width:780px){.grid{grid-template-columns:1fr}header{padding:18px 20px}}
+</style></head><body><header><h1>Sitewatch</h1><span>Local monitoring prototype</span></header><main class="wrap"><div class="grid"><section class="card"><h2>Monitors</h2><p class="sub">External HTTP checks and latest evidence</p><div id="monitors">Loading…</div></section>
+<section class="card"><h2>Add a monitor</h2><p class="sub">Public HTTP/HTTPS targets only</p><form id="add"><label>Service name<input name="name" required maxlength="100" placeholder="Checkout API"></label><label>URL<input name="url" type="url" required placeholder="https://example.com/health"></label><label>Interval seconds<input name="interval_seconds" type="number" min="30" max="3600" value="60"></label><label>Timeout seconds<input name="timeout_seconds" type="number" min="1" max="10" value="5"></label><label>Expected response text (optional)<input name="expected_text" maxlength="200" placeholder="healthy"></label><button>Add monitor</button><div id="error" class="small"></div></form></section></div><section class="card" style="margin-top:20px"><h2>Active incidents</h2><div id="incidents">Loading…</div></section></main>
+<script>
+function esc(s){const el=document.createElement('div');el.textContent=String(s??'');return el.innerHTML}
+async function load(){let [m,i]=await Promise.all([fetch('/api/monitors').then(r=>r.json()),fetch('/api/incidents').then(r=>r.json())]);document.querySelector('#monitors').innerHTML=m.length?m.map(x=>{let c=x.latest_check;return '<div class=\"row\"><div><div class=\"name\">'+esc(x.name)+'</div><div class=\"url\">'+esc(x.url)+'</div><div class=\"small\">'+(c?esc(c.message)+' · '+(c.duration_ms??'—')+' ms · '+esc(c.checked_at):'Waiting for first check')+'</div></div><div><span class=\"status '+x.status+'\">'+x.status+'</span><br><button class=\"secondary\" onclick=\"runCheck('+x.id+')\">Check now</button></div></div>'}).join(''):'<div class=\"empty\">No monitors yet. Add a public endpoint.</div>';document.querySelector('#incidents').innerHTML=i.length?i.map(x=>'<div class=\"incident\"><b>'+esc(x.monitor_name)+'</b><div>'+esc(x.summary)+'</div><div class=\"small\">Started '+esc(x.started_at)+'</div></div>').join(''):'<div class=\"empty\">No active incidents.</div>'}
+document.querySelector('#add').addEventListener('submit',async e=>{e.preventDefault();let body=Object.fromEntries(new FormData(e.target));body.interval_seconds=Number(body.interval_seconds);body.timeout_seconds=Number(body.timeout_seconds);let r=await fetch('/api/monitors',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});let x=await r.json();if(!r.ok){document.querySelector('#error').textContent=x.error||'Could not create monitor';return}e.target.reset();document.querySelector('#error').textContent='';load()});
+async function runCheck(id){await fetch('/api/monitors/'+id+'/check',{method:'POST'});load()}load();setInterval(load,10000);
+</script></body></html>"""
+
+class Handler(BaseHTTPRequestHandler):
+    server_version="Sitewatch/0.1"
+    def log_message(self,fmt,*args):print("%s - %s"%(self.address_string(),fmt%args))
+    def send_json(self,status,data,content_type="application/json; charset=utf-8"):
+        body=data if isinstance(data,bytes) else (data.encode() if isinstance(data,str) else json.dumps(data).encode())
+        self.send_response(status);self.send_header("Content-Type",content_type);self.send_header("Content-Length",str(len(body)));self.send_header("X-Content-Type-Options","nosniff");self.end_headers();self.wfile.write(body)
+    def read_body(self):
+        try:
+            size=int(self.headers.get("Content-Length","0"))
+            if size<0 or size>16384:raise ValueError()
+            return json.loads(self.rfile.read(size) or b"{}")
+        except (ValueError,json.JSONDecodeError):raise ValueError("Invalid JSON request body.")
+    def do_GET(self):
+        path=urlparse(self.path).path
+        if path=="/":return self.send_json(200,INDEX,"text/html; charset=utf-8")
+        if path=="/api/monitors":return self.send_json(200,service.list_monitors())
+        if path=="/api/incidents":
+            with connect() as db:
+                rows=db.execute("""SELECT i.*,m.name AS monitor_name FROM incidents i JOIN monitors m ON m.id=i.monitor_id WHERE i.state='open' ORDER BY i.started_at DESC""").fetchall()
+                return self.send_json(200,[dict(r) for r in rows])
+        parts=path.strip("/").split("/")
+        if len(parts)==3 and parts[:2]==["api","monitors"] and parts[2].isdigit():
+            item=service.get_monitor(int(parts[2]));return self.send_json(200,item) if item else self.send_json(404,{"error":"Monitor not found"})
+        if len(parts)==4 and parts[:2]==["api","monitors"] and parts[2].isdigit() and parts[3]=="checks":
+            with connect() as db:
+                rows=db.execute("SELECT * FROM checks WHERE monitor_id=? ORDER BY id DESC LIMIT 100",(int(parts[2]),)).fetchall()
+                return self.send_json(200,[dict(r) for r in rows])
+        return self.send_json(404,{"error":"Not found"})
+    def do_POST(self):
+        path=urlparse(self.path).path
+        try:
+            if path=="/api/monitors":
+                data=self.read_body();name=str(data.get("name","")).strip();url=str(data.get("url","")).strip();interval=int(data.get("interval_seconds",60));timeout=float(data.get("timeout_seconds",5));expected=data.get("expected_text")
+                if not name or len(name)>100:return self.send_json(400,{"error":"Name is required and must be at most 100 characters."})
+                if not url or len(url)>2048:return self.send_json(400,{"error":"A valid URL is required."})
+                if not 30<=interval<=3600:return self.send_json(400,{"error":"Interval must be from 30 to 3600 seconds."})
+                if not 1<=timeout<=10:return self.send_json(400,{"error":"Timeout must be from 1 to 10 seconds."})
+                if expected is not None and (not isinstance(expected,str) or len(expected)>200):return self.send_json(400,{"error":"Expected text must be at most 200 characters."})
+                item=service.create_monitor({"name":name,"url":url,"interval_seconds":interval,"timeout_seconds":timeout,"expected_statuses":[200],"expected_text":expected or None})
+                self.server.wakeup.set();return self.send_json(201,item)
+            parts=path.strip("/").split("/")
+            if len(parts)==4 and parts[:2]==["api","monitors"] and parts[2].isdigit() and parts[3]=="check":
+                monitor=service.get_monitor(int(parts[2]))
+                if not monitor:return self.send_json(404,{"error":"Monitor not found"})
+                result=execute(monitor);service.store_result(monitor["id"],result);return self.send_json(200,result)
+            return self.send_json(404,{"error":"Not found"})
+        except ValueError as exc:return self.send_json(400,{"error":str(exc)})
+        except Exception as exc:print("Request error: %s"%exc);return self.send_json(500,{"error":"Internal server error"})
+    def do_DELETE(self):
+        parts=urlparse(self.path).path.strip("/").split("/")
+        if len(parts)==3 and parts[:2]==["api","monitors"] and parts[2].isdigit():
+            ok=service.delete_monitor(int(parts[2]));return self.send_json(204,b"") if ok else self.send_json(404,{"error":"Monitor not found"})
+        return self.send_json(404,{"error":"Not found"})
+
+class Server(ThreadingHTTPServer):
+    daemon_threads=True
+    allow_reuse_address=True
+
+def serve(host="127.0.0.1",port=8000):
+    server=Server((host,port),Handler);server.wakeup=threading.Event();return server
